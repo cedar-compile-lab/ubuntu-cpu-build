@@ -1,0 +1,137 @@
+name: Pinned CPU build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ github.ref_name == github.event.repository.default_branch && github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUNNER_PIN: da36a8e152bca4e6fcf10a9c11af5445082b1067
+      GGML_PIN: 9bad7ce3328d8e28bf989c8589cbcf82eb9fa429
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Verify runner and fetch pinned public source
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID/$VERSION_ID/$(uname -m)" = 'ubuntu/22.04/x86_64'
+          printf 'OS: %s %s; target: %s\n' "$ID" "$VERSION_ID" "$(uname -m)"
+          getconf GNU_LIBC_VERSION
+          gcc --version | head -n 1
+          g++ --version | head -n 1
+          cmake --version | head -n 1
+          git clone --depth 1 --branch master-1266-da36a8e https://github.com/leejet/stable-diffusion.cpp.git src
+          test "$(git -C src rev-parse HEAD)" = "$RUNNER_PIN"
+          git -C src -c protocol.file.allow=never submodule update --init --recursive --depth 1
+          git -C src submodule status --recursive | tee submodules.txt
+          test -s submodules.txt
+          if grep -Eq '^[+U-]' submodules.txt; then
+            echo 'STOP: submodule is uninitialized, mismatched, or conflicted.'
+            exit 1
+          fi
+          test "$(git -C src rev-parse HEAD:ggml)" = "$GGML_PIN"
+          test "$(git -C src/ggml rev-parse HEAD)" = "$GGML_PIN"
+          test -z "$(git -C src status --porcelain --untracked-files=no)"
+      - name: Build the pinned CPU CLI serially
+        run: |
+          set -euo pipefail
+          cmake -S src -B build -DCMAKE_BUILD_TYPE=Release \
+            -DSD_BUILD_EXAMPLES=ON -DSD_BUILD_PCH=OFF \
+            -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_OPENSSL=OFF \
+            -DSD_USE_SYSTEM_GGML=OFF -DSD_USE_UPSTREAM_GGML=OFF \
+            -DSD_CUDA=OFF -DSD_HIPBLAS=OFF -DSD_METAL=OFF -DSD_VULKAN=OFF \
+            -DSD_OPENCL=OFF -DSD_SYCL=OFF -DSD_MUSA=OFF \
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON
+          cmake --build build --config Release --target sd-cli --parallel 1
+      - name: Check exact binary and runtime dependencies
+        run: |
+          set -euo pipefail
+          binary=build/bin/sd-cli
+          test -x "$binary"
+          file "$binary"
+          LC_ALL=C readelf -W -h "$binary" | tee elf-header.txt
+          grep -q 'Advanced Micro Devices X86-64' elf-header.txt
+          LC_ALL=C readelf -W -d "$binary" | tee elf-dynamic.txt
+          LC_ALL=C readelf -W --version-info "$binary" | tee elf-versions.txt
+          python3 - <<'PYABI'
+          import pathlib, re, sys
+          report = pathlib.Path('elf-versions.txt').read_text()
+          if 'GLIBC_PRIVATE' in report:
+              sys.exit('STOP: binary requires GLIBC_PRIVATE.')
+          versions = sorted({m.group(1) for m in re.finditer(r'\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b', report)})
+          if not versions:
+              sys.exit('STOP: no GLIBC version requirements parsed from the dynamic binary.')
+          def version(text):
+              return tuple(int(part) for part in text.split('.'))
+          newer = [v for v in versions if version(v) > (2, 35)]
+          if newer:
+              sys.exit('STOP: target GLIBC 2.35 cannot satisfy: ' + ', '.join(newer))
+          print('Build-time GLIBC requirement ceiling checked: ' + max(versions, key=version))
+          PYABI
+          if grep -Eq '\((RPATH|RUNPATH)\)' elf-dynamic.txt; then
+            echo 'STOP: runtime search path requires review.'
+            exit 1
+          fi
+          while IFS= read -r dep; do
+            case "$dep" in
+              libc.so.6|libm.so.6|libstdc++.so.6|libgcc_s.so.1|libgomp.so.1|libpthread.so.0|libdl.so.2|librt.so.1|libatomic.so.1|ld-linux-x86-64.so.2) ;;
+              *) printf 'STOP: unreviewed dynamic dependency %s\n' "$dep"; exit 1 ;;
+            esac
+          done < <(sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p' elf-dynamic.txt)
+          LC_ALL=C ldd "$binary" | tee runtime-deps.txt
+          if grep -q 'not found' runtime-deps.txt || grep -Eq '=> .*\/(build|src)\/' runtime-deps.txt; then
+            echo 'STOP: missing or project-built runtime dependency.'
+            exit 1
+          fi
+          sha256sum "$binary"
+      - name: Package binary with notices and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p package/notices dist
+          install -m 0755 build/bin/sd-cli package/sd-cli
+          cp src/LICENSE package/notices/stable-diffusion.cpp.txt
+          cp src/ggml/LICENSE package/notices/ggml.txt
+          cp src/thirdparty/oniguruma/COPYING package/notices/oniguruma.txt
+          cp src/thirdparty/utf8proc/LICENSE.md package/notices/utf8proc.md
+          cp src/thirdparty/LICENSE.darts_clone.txt package/notices/darts-clone.txt
+          cp src/thirdparty/README.md package/notices/thirdparty-upstream.md
+          # Preserve original notices embedded in these upstream headers.
+          cp src/thirdparty/{stb_image.h,stb_image_resize.h,stb_image_write.h,miniz.h,httplib.h,json.hpp} package/notices/
+          curl --proto '=https' --fail --silent --show-error --location \
+            https://raw.githubusercontent.com/nlohmann/json/bc889afb4c5bf1c0d8ee29ef35eaaf4c8bef8a5d/LICENSE.MIT \
+            -o package/notices/nlohmann-json-MIT.txt
+          curl --proto '=https' --fail --silent --show-error --location \
+            https://raw.githubusercontent.com/kuba--/zip/de93e26c61d9899e6c415264122fabcb7aefb160/LICENSE.txt \
+            -o package/notices/kuba-zip.txt
+          printf '%s\n' \
+            '86b998c792894ccb911a1cb7994f7a9652894e7a094c0b5e45be2f553f45cf14  package/notices/nlohmann-json-MIT.txt' \
+            '6c1643ab0353b42030e903654fdb3845570b741da5ffafcaf9d305e8ec79a4a0  package/notices/kuba-zip.txt' \
+            | sha256sum --check --strict
+          cp submodules.txt elf-header.txt elf-dynamic.txt elf-versions.txt runtime-deps.txt package/
+          printf 'stable-diffusion.cpp %s\nGGML %s\n' "$RUNNER_PIN" "$GGML_PIN" > package/upstream-pins.txt
+          (cd package && sha256sum sd-cli > BINARY.SHA256 && cat BINARY.SHA256)
+          tar -C package -czf dist/sd-cli-ubuntu-22.04-x86_64.tar.gz .
+          (cd dist && sha256sum sd-cli-ubuntu-22.04-x86_64.tar.gz > SHA256SUMS && cat SHA256SUMS)
+      - name: Retain only the checked build artifact
+        id: build-artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: sd-cli-ubuntu-22.04-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Report uploaded artifact digest
+        env:
+          ARTIFACT_DIGEST: ${{ steps.build-artifact.outputs.artifact-digest }}
+        run: |
+          printf 'Artifact SHA-256: %s\n' "$ARTIFACT_DIGEST"
