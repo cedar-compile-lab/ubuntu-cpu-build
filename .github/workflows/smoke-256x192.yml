@@ -1,0 +1,345 @@
+name: Pinned CPU smoke 256x192
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pinned-cpu-smoke-256x192
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    if: ${{ github.run_attempt == '1' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUNNER_PIN: da36a8e152bca4e6fcf10a9c11af5445082b1067
+      GGML_PIN: 9bad7ce3328d8e28bf989c8589cbcf82eb9fa429
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Build the pinned CPU CLI on this temporary runner
+        run: |
+          set -euo pipefail
+          umask 077
+          . /etc/os-release
+          test "$ID/$VERSION_ID/$(uname -m)" = 'ubuntu/22.04/x86_64'
+          grep -qw avx2 /proc/cpuinfo
+          grep -qw fma /proc/cpuinfo
+          test -n "$RUNNER_TEMP"
+          root="$RUNNER_TEMP/pinned-smoke-work"
+          mkdir -m 700 -- "$root"
+          printf 'Runner: %s %s %s\n' "$ID" "$VERSION_ID" "$(uname -m)"
+          getconf GNU_LIBC_VERSION
+          gcc -dumpfullversion
+          g++ -dumpfullversion
+          cmake --version | sed -n '1p'
+          git clone --depth 1 --branch master-1266-da36a8e https://github.com/leejet/stable-diffusion.cpp.git "$root/src"
+          test "$(git -C "$root/src" rev-parse HEAD)" = "$RUNNER_PIN"
+          git -C "$root/src" -c protocol.file.allow=never submodule update --init --recursive --depth 1
+          git -C "$root/src" submodule status --recursive | tee "$root/submodules.txt"
+          test -s "$root/submodules.txt"
+          if grep -Eq '^[+U-]' "$root/submodules.txt"; then exit 1; fi
+          test "$(git -C "$root/src" rev-parse HEAD:ggml)" = "$GGML_PIN"
+          test "$(git -C "$root/src/ggml" rev-parse HEAD)" = "$GGML_PIN"
+          test -z "$(git -C "$root/src" status --porcelain --untracked-files=no)"
+          cmake -S "$root/src" -B "$root/build" -DCMAKE_BUILD_TYPE=Release \
+            -DSD_BUILD_EXAMPLES=ON -DSD_BUILD_PCH=OFF \
+            -DSD_WEBP=OFF -DSD_WEBM=OFF -DSD_OPENSSL=OFF \
+            -DSD_USE_SYSTEM_GGML=OFF -DSD_USE_UPSTREAM_GGML=OFF \
+            -DSD_CUDA=OFF -DSD_HIPBLAS=OFF -DSD_METAL=OFF -DSD_VULKAN=OFF \
+            -DSD_OPENCL=OFF -DSD_SYCL=OFF -DSD_MUSA=OFF \
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON
+          cmake --build "$root/build" --config Release --target sd-cli --parallel 1
+          test -x "$root/build/bin/sd-cli"
+          readelf -W -h "$root/build/bin/sd-cli" > "$root/elf-header.txt"
+          readelf -W -d "$root/build/bin/sd-cli" > "$root/elf-dynamic.txt"
+          readelf -W --version-info "$root/build/bin/sd-cli" > "$root/elf-versions.txt"
+          grep -q 'Advanced Micro Devices X86-64' "$root/elf-header.txt"
+          if grep -Eq '\((RPATH|RUNPATH)\)' "$root/elf-dynamic.txt"; then exit 1; fi
+          if grep -q 'GLIBC_PRIVATE' "$root/elf-versions.txt"; then exit 1; fi
+          python3 - "$root/elf-versions.txt" <<'PYABI'
+          import pathlib, re, sys
+          text = pathlib.Path(sys.argv[1]).read_text()
+          versions = [tuple(int(v) for v in item.split('.')) for item in re.findall(r'\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b',text)]
+          if not versions or max(versions) > (2,35):
+              sys.exit('STOP: binary requires unreviewed GLIBC symbols')
+          PYABI
+          while IFS= read -r dep; do
+            case "$dep" in
+              libc.so.6|libm.so.6|libstdc++.so.6|libgcc_s.so.1|libgomp.so.1|libpthread.so.0|libdl.so.2|librt.so.1|libatomic.so.1|ld-linux-x86-64.so.2) ;;
+              *) printf 'STOP: unreviewed dynamic dependency %s\n' "$dep"; exit 1 ;;
+            esac
+          done < <(sed -nE 's/.*\(NEEDED\).*\[([^]]+)\].*/\1/p' "$root/elf-dynamic.txt")
+          LC_ALL=C ldd "$root/build/bin/sd-cli" > "$root/runtime-deps.txt"
+          if grep -Eq 'not found|=> .*\/(build|src)\/' "$root/runtime-deps.txt"; then exit 1; fi
+          /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "$root/build/bin/sd-cli" --help > "$root/help.txt" 2>&1
+          for opt in --diffusion-model --llm --taesd --mmap --steps --sampling-method; do
+            grep -q -- "$opt" "$root/help.txt"
+          done
+          printf 'In-job CLI SHA-256: %s\n' "$(sha256sum "$root/build/bin/sd-cli" | cut -d ' ' -f 1)"
+
+      - name: Verify public weights and run one isolated fictional smoke
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/pinned-smoke-work"
+          out="$RUNNER_TEMP/pinned-smoke-output"
+          weights="$root/ephemeral-weights"
+          test -d "$root"
+          test ! -L "$root"
+          mkdir -m 700 -- "$weights" "$out"
+          trap 'rm -rf -- "$weights"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          avail="$(df -B1 --output=avail "$root" | tail -n 1 | tr -d '[:space:]')"
+          test "$avail" -ge 5368709120
+          unshare -Urn -- awk 'NR > 2 && $1 != "lo:" { bad=1 } $1 == "lo:" { loop=1 } END { exit (!!bad || !loop) }' /proc/net/dev
+          get_weight() {
+            local repo="$1" rev="$2" name="$3" bytes="$4" sha="$5"
+            curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+              --location --max-redirs 8 --connect-timeout 15 --max-time 240 --max-filesize "$bytes" \
+              --output "$weights/$name.part" "https://huggingface.co/$repo/resolve/$rev/$name"
+            test "$(stat -c %s -- "$weights/$name.part")" = "$bytes"
+            printf '%s  %s\n' "$sha" "$weights/$name.part" | sha256sum --check --strict --status
+            mv -- "$weights/$name.part" "$weights/$name"
+            printf 'Verified %s (%s bytes), SHA-256 %s\n' "$name" "$bytes" "$sha"
+          }
+          get_weight unsloth/FLUX.2-klein-4B-GGUF a09d5bb51ac4000ccd9643d10e9db3ed14200508 \
+            flux-2-klein-4b-Q2_K.gguf 1827807808 681423838cec5788fb2d6227a2d79a254f72cebba75806811fb408181970eaef
+          get_weight unsloth/Qwen3-4B-GGUF 22c9fc8a8c7700b76a1789366280a6a5a1ad1120 \
+            Qwen3-4B-Q2_K.gguf 1669500192 a5f2398927fa06fe12074aa39086004300185b82de53a1d2623b0f015e3881b0
+          get_weight madebyollin/taef2 bd244ebfe4398c84fbf312a2f1c868c676b500e3 \
+            taef2.safetensors 10723524 701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a
+          python3 - "$root" "$out" <<'PYSMOKE'
+          import datetime, hashlib, json, os, pathlib, re, resource, signal, struct, subprocess, sys, time, zlib
+
+          root, out = map(pathlib.Path, sys.argv[1:])
+          cli = root / 'build/bin/sd-cli'
+          weights = root / 'ephemeral-weights'
+          image = out / 'fictional-256x192.png'
+          prompt = 'Original matte watercolor: one blue wooden block next to one yellow pear on a bare cream table, soft light, no text.'
+          deadline_s = 108
+          cg_reserve = 128 * 2**20
+          vm_reserve = 1024 * 2**20
+          start_floor = 6 * 2**30
+          events_keys = ('high', 'max', 'oom', 'oom_kill', 'oom_group_kill')
+          stat_keys = ('anon', 'kernel', 'file', 'active_file', 'inactive_file', 'file_mapped', 'file_dirty', 'file_writeback', 'unevictable', 'workingset_refault_file', 'pgscan', 'pgsteal', 'pgscan_direct', 'pgsteal_direct', 'pgmajfault')
+          now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds')
+          cgroot = pathlib.Path('/sys/fs/cgroup').resolve()
+          relative = next((line[3:] for line in pathlib.Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::')), None)
+          cgroups = []
+          if relative is not None:
+              parent = (cgroot / relative.lstrip('/')).resolve()
+              if not parent.is_relative_to(cgroot):
+                  sys.exit('STOP: invalid cgroup path')
+              while True:
+                  if (parent / 'memory.current').is_file():
+                      cgroups.append(parent)
+                  if parent == cgroot:
+                      break
+                  parent = parent.parent
+
+          def optional(path):
+              return path.read_text() if path.is_file() else None
+
+          def statmap(text, fields):
+              if text is None:
+                  return None
+              all_values = {k: int(v) for k, v in (line.split() for line in text.splitlines())}
+              return {k: all_values.get(k) for k in fields}
+
+          def observation():
+              vm = {k.rstrip(':'): int(v) * 1024 for k, v, *_ in (line.split() for line in pathlib.Path('/proc/meminfo').read_text().splitlines())}
+              if vm['MemAvailable'] < 0:
+                  raise RuntimeError('invalid VM memory reading')
+              return vm['MemTotal'], vm['MemAvailable']
+
+          def take_snapshot(detailed=False):
+              total, available = observation()
+              sample = {'vm_total': total, 'vm_available': available, 'cgroups': []}
+              for directory in cgroups:
+                  lim = optional(directory / 'memory.max')
+                  item = {'current': int((directory / 'memory.current').read_text()), 'limit': int(lim) if lim is not None and lim.strip().isdigit() else None, 'events': statmap(optional(directory / 'memory.events'), events_keys)}
+                  if detailed:
+                      peak = optional(directory / 'memory.peak')
+                      item.update(lifetime_peak=int(peak) if peak is not None else None, stat=statmap(optional(directory / 'memory.stat'), stat_keys), pressure=optional(directory / 'memory.pressure'))
+                  sample['cgroups'].append(item)
+              if detailed:
+                  sample['vm_memory_pressure'] = optional(pathlib.Path('/proc/pressure/memory'))
+              return sample
+
+          def bad_events(prior, observed):
+              return any((new['events'] or {}).get(key) is not None and (old['events'] or {}).get(key) is not None and new['events'][key] > old['events'][key] for old, new in zip(prior['cgroups'], observed['cgroups']) for key in events_keys)
+
+          def low_memory(sample, vm_min, cgroup_min):
+              return sample['vm_available'] < vm_min or any(x['limit'] is not None and x['limit'] - x['current'] < cgroup_min for x in sample['cgroups'])
+
+          def counter_delta(old, new):
+              if old is None or new is None:
+                  return None
+              return {k: new[k] - v if v is not None and new[k] is not None else None for k, v in old.items()}
+
+          baseline = take_snapshot(True)
+          if low_memory(baseline, start_floor, start_floor):
+              sys.exit('STOP: runner needs at least 6 GiB available in VM and each finite cgroup before render')
+          cgroup_peaks = [x['current'] for x in baseline['cgroups']]
+          vm_min_available = baseline['vm_available']
+          start = time.monotonic()
+          started = now()
+          why = None
+          exact = [str(cli), '--diffusion-model', str(weights / 'flux-2-klein-4b-Q2_K.gguf'), '--llm', str(weights / 'Qwen3-4B-Q2_K.gguf'), '--taesd', str(weights / 'taef2.safetensors'), '--mmap', '-t', '1', '-W', '256', '-H', '192', '--steps', '1', '--cfg-scale', '1', '--sampling-method', 'euler', '-s', '74031', '-p', prompt, '-o', str(image)]
+          with (root / 'render.log').open('xb') as log:
+              p = subprocess.Popen(['/usr/bin/timeout', '--kill-after=1s', '108s', '/usr/bin/unshare', '-Urn', '--', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', '/usr/bin/stdbuf', '-oL', '-eL', *exact], cwd=root, env={'PATH':'/usr/bin:/bin','LC_ALL':'C'}, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+              due = start
+              try:
+                  while True:
+                      tick = time.monotonic()
+                      if tick - due > 0.250:
+                          why = 'memory supervisor missed sampling budget'; break
+                      sample = take_snapshot(); vm_min_available = min(vm_min_available, sample['vm_available'])
+                      cgroup_peaks = [max(a, b['current']) for a, b in zip(cgroup_peaks, sample['cgroups'])]
+                      if low_memory(sample, vm_reserve, cg_reserve) or bad_events(baseline, sample):
+                          why = 'memory reserve reached or cgroup pressure-limit/OOM event incremented'; break
+                      rc = p.poll()
+                      if rc is not None:
+                          if rc != 0:
+                              why = 'render process stopped with status ' + str(rc)
+                          break
+                      if tick - start >= deadline_s:
+                          why = '108-second deadline reached'; break
+                      due += 0.1
+                      time.sleep(max(0, due - time.monotonic()))
+              except Exception:
+                  why = 'memory instrumentation failed'
+              finally:
+                  if p.poll() is None:
+                      try: os.killpg(p.pid, signal.SIGTERM)
+                      except ProcessLookupError: pass
+                      try: p.wait(timeout=1)
+                      except subprocess.TimeoutExpired:
+                          try: os.killpg(p.pid, signal.SIGKILL)
+                          except ProcessLookupError: pass
+                          p.wait(timeout=2)
+          elapsed = round(time.monotonic() - start, 3)
+          rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+          end = take_snapshot(True)
+          if bad_events(baseline, end):
+              why = 'cgroup pressure-limit/OOM event incremented before process reap'
+          print(f'Render elapsed {elapsed:.3f} s; max RSS {rss} KiB; minimum sampled VM available {vm_min_available} bytes')
+          print('Cgroup sampled peaks (leaf to root): ' + json.dumps(cgroup_peaks))
+          log_data = (root / 'render.log').read_bytes()
+          stages = {k: v in log_data for k, v in {'encoded': b'encode_prompt completed', 'sampling_started': b'sampling started:', 'one_image_saved': b'1/1 images saved'}.items()}
+          print('Render stage markers: ' + json.dumps(stages, sort_keys=True))
+          if why:
+              sys.exit('STOP: ' + why)
+
+          # Fully decode non-interlaced 8-bit RGB/RGBA PNG scanlines using the standard library.
+          def decode_png(path):
+              if not path.is_file() or not 0 < path.stat().st_size <= 524288:
+                  raise ValueError('missing or oversize PNG')
+              data = path.read_bytes()
+              if data[:8] != b'\x89PNG\r\n\x1a\n':
+                  raise ValueError('invalid PNG signature')
+              pos = 8; header = None; compressed = bytearray(); ended = False; idat_done = False
+              while pos < len(data):
+                  if pos+12 > len(data): raise ValueError('truncated chunk')
+                  length, tag = struct.unpack_from('>I4s', data, pos)
+                  end = pos+12+length
+                  if end > len(data): raise ValueError('truncated chunk payload')
+                  body = data[pos+8:end-4]
+                  if zlib.crc32(tag+body) != struct.unpack_from('>I',data,end-4)[0]: raise ValueError('chunk CRC mismatch')
+                  if header is None and tag != b'IHDR': raise ValueError('IHDR must be first')
+                  if tag == b'IHDR':
+                      if header is not None or length != 13: raise ValueError('unexpected IHDR')
+                      header = struct.unpack('>IIBBBBB',body)
+                  elif tag == b'IDAT':
+                      if idat_done: raise ValueError('noncontiguous IDAT')
+                      compressed.extend(body)
+                  elif tag == b'IEND':
+                      if length or end != len(data): raise ValueError('unexpected PNG trailer')
+                      ended = True
+                  elif not tag[0] & 32 or tag in (b'acTL',b'fcTL',b'fdAT'):
+                      raise ValueError('unsupported critical or animation chunk')
+                  if compressed and tag != b'IDAT': idat_done = True
+                  pos = end
+              if not ended or not compressed or not header: raise ValueError('incomplete PNG')
+              w,h,depth,color,compress,filter_method,interlace = header
+              if (w,h,depth,compress,filter_method,interlace) != (256,192,8,0,0,0) or color not in (2,6):
+                  raise ValueError('expected exact native 256x192 RGB/RGBA 8-bit PNG')
+              channels = 3 if color == 2 else 4
+              stride = w * channels
+              expected = (stride+1)*h
+              inflate = zlib.decompressobj()
+              raw = inflate.decompress(bytes(compressed),expected+1)
+              if len(raw)!=expected or not inflate.eof or inflate.unused_data or inflate.unconsumed_tail: raise ValueError('incomplete or unexpected zlib stream')
+              prev = bytearray(stride); pixels = hashlib.sha256()
+              for y in range(h):
+                  base = y*(stride+1); kind = raw[base]; row = bytearray(raw[base+1:base+stride+1])
+                  if kind > 4: raise ValueError('invalid row filter')
+                  for x in range(stride):
+                      left = row[x-channels] if x>=channels else 0
+                      above = prev[x]; upper_left = prev[x-channels] if x>=channels else 0
+                      if kind==1: adjust=left
+                      elif kind==2: adjust=above
+                      elif kind==3: adjust=(left+above)//2
+                      elif kind==4:
+                          prob=left+above-upper_left; da=abs(prob-left); db=abs(prob-above); dc=abs(prob-upper_left)
+                          adjust=left if da<=db and da<=dc else above if db<=dc else upper_left
+                      else: adjust=0
+                      row[x]=(row[x]+adjust)&255
+                  pixels.update(row); prev=row
+              return {'width':w,'height':h,'mode':'RGB8' if channels==3 else 'RGBA8','bytes':len(data),'sha256':hashlib.sha256(data).hexdigest(),'decoded_pixel_sha256':pixels.hexdigest(),'full_decode':True}
+
+          native = decode_png(image)
+          build_hash = hashlib.sha256()
+          with cli.open('rb') as f:
+              for part in iter(lambda: f.read(1024 * 1024), b''):
+                  build_hash.update(part)
+          stat_deltas = [counter_delta({k:v for k,v in source['stat'].items() if k.startswith(('workingset_','pg'))}, {k:v for k,v in target['stat'].items() if k.startswith(('workingset_','pg'))}) if source['stat'] is not None and target['stat'] is not None else None for source,target in zip(baseline['cgroups'],end['cgroups'])]
+          evidence = {'scope':'fictional diagnostic only','run_id':int(os.environ['GITHUB_RUN_ID']),'source_pin':os.environ['RUNNER_PIN'],'ggml_pin':os.environ['GGML_PIN'],'binary_sha256':build_hash.hexdigest(),'native':native,'started_at_utc':started,'elapsed_seconds':elapsed,'max_rss_kib':rss,'vm_min_available_bytes':vm_min_available,'cgroup_sampled_peaks_leaf_to_root_bytes':cgroup_peaks,'cgroup_counter_deltas':[counter_delta(a['events'],b['events']) for a,b in zip(baseline['cgroups'],end['cgroups'])],'cgroup_reclaim_and_fault_deltas':stat_deltas,'memory_before':baseline,'memory_after':end,'memory_note':'Cgroup readings include other charge in sampled groups; lifetime peaks may include build. Null means unavailable. VM MemAvailable is the fallback when cgroup memory is unavailable.','settings':{'width':256,'height':192,'threads':1,'sampler':'Euler','steps':1,'cfg':1,'seed':74031,'mmap':True,'decode':'TAEF2 final','image_input':False,'network_namespace':'isolated'},'prompt_sha256':hashlib.sha256(prompt.encode()).hexdigest(),'weight_sha256':['681423838cec5788fb2d6227a2d79a254f72cebba75806811fb408181970eaef','a5f2398927fa06fe12074aa39086004300185b82de53a1d2623b0f015e3881b0','701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a']}
+          (out / 'evidence.json').write_text(json.dumps(evidence,indent=2)+'\n')
+          if (out / 'evidence.json').stat().st_size > 65536:
+              sys.exit('STOP: evidence size exceeded')
+          print('Verified native: '+json.dumps(native,sort_keys=True))
+          PYSMOKE
+          rm -rf -- "$weights"
+          test ! -e "$weights"
+          test "$(find "$out" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 2
+          test -f "$out/fictional-256x192.png"
+          test -f "$out/evidence.json"
+          test ! -L "$out/fictional-256x192.png"
+          test ! -L "$out/evidence.json"
+
+      - name: Upload only the fictional PNG and evidence
+        id: smoke-artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: fictional-256x192-smoke
+          path: |
+            ${{ runner.temp }}/pinned-smoke-output/fictional-256x192.png
+            ${{ runner.temp }}/pinned-smoke-output/evidence.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          include-hidden-files: false
+
+      - name: Report smoke artifact digest
+        env:
+          ARTIFACT_DIGEST: ${{ steps.smoke-artifact.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          printf 'Smoke artifact SHA-256: %s\n' "$ARTIFACT_DIGEST"
+
+      - name: Remove all temporary smoke job files
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          test -n "$RUNNER_TEMP"
+          rm -rf -- "$RUNNER_TEMP/pinned-smoke-work" "$RUNNER_TEMP/pinned-smoke-output"
